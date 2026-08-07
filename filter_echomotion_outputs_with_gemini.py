@@ -379,6 +379,320 @@ def copy_video(src: Path, bucket_dir: Path, bucket_names: list[str]) -> Path:
     return dst
 
 
+
+def hardlink_or_copy(src: Path, dst: Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        if dst.stat().st_size == src.stat().st_size:
+            return
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def categorical_counts(result: dict[str, Any]) -> dict[str, int]:
+    ratings = result.get('ratings') or {}
+    return {
+        'auto_reject_count': sum(1 for v in ratings.values() if v == 'auto_reject'),
+        'borderline_count': sum(1 for v in ratings.values() if v == 'borderline'),
+        'acceptable_count': sum(1 for v in ratings.values() if v == 'acceptable'),
+    }
+
+
+def organized_bucket_name(row: dict[str, Any], rating_mode: str) -> str:
+    bucket = row.get('bucket')
+    if rating_mode != 'categorical':
+        return str(bucket or 'manual_review')
+    counts = categorical_counts(row.get('result') or {})
+    if bucket == 'autoreject' or counts['auto_reject_count'] > 0:
+        return 'autoreject'
+    if bucket == 'manual_review' or counts['borderline_count'] >= 3:
+        return 'no-autoreject-at-least-3-borderline'
+    return 'no-autoreject-at-most-2-borderline'
+
+
+def organized_bucket_dir(output_dir: Path, row: dict[str, Any], rating_mode: str) -> Path:
+    name = organized_bucket_name(row, rating_mode)
+    if rating_mode == 'categorical' and name.startswith('no-autoreject'):
+        return output_dir / 'pass' / name
+    return output_dir / name
+
+
+def seed_folder_label(side_by_side: Path) -> str:
+    return side_by_side.name.removesuffix('_side-by-side.mp4')
+
+
+def load_preprocess_rows(path: Path | None) -> dict[tuple[str, str], dict[str, Any]]:
+    if not path or not path.exists():
+        return {}
+    out: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in path.read_text(encoding='utf-8').splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        pair_id = str(row.get('pair_id') or '')
+        iteration = row.get('iteration')
+        if pair_id and isinstance(iteration, int):
+            out[(pair_id, f'v{iteration:02d}')] = row
+    return out
+
+
+def build_organized_metadata(row: dict[str, Any], dest_dir: Path, included_mp4s: list[Path], preprocess_rows: dict[tuple[str, str], dict[str, Any]]) -> dict[str, Any]:
+    video = Path(row['video_path'])
+    meta = row.get('metadata') or parse_video_name(video)
+    pair_id = str(meta.get('pair_id') or video.name[:6])
+    variant = str(meta.get('variant') or '')
+    seed = str(meta.get('seed') or video.parent.name.removeprefix('seed_'))
+    prep = preprocess_rows.get((pair_id, variant), {})
+    result = row.get('result') or {}
+    ratings = result.get('ratings') or {}
+    counts = categorical_counts(result)
+    final_bucket = organized_bucket_name(row, str(row.get('rating_mode') or row.get('evaluation_mode', {}).get('rating_mode') or 'categorical'))
+    return {
+        'motion_id': pair_id,
+        'seed': seed,
+        'variant': variant,
+        'job_id': seed_folder_label(video),
+        'source_seed_dir': str(video.parent),
+        'organized_seed_dir': str(dest_dir),
+        'included_mp4s': [str(p) for p in included_mp4s],
+        'motionfix': {
+            'edit_instruction': prep.get('edit_instruction'),
+            'source_preview': prep.get('source_preview'),
+            'target_preview': prep.get('target_preview'),
+        },
+        'echomotion': {
+            'prompt_json_path': prep.get('prompt_json_path'),
+            'detailed_prompt': (prep.get('prompt_result') or {}).get('prompt'),
+            'prompt_result': prep.get('prompt_result'),
+            'motion_info': prep.get('motion_info'),
+        },
+        'gemini_prompt_generation': {
+            'gemini_instruction_path': prep.get('gemini_instruction_path'),
+            'quota_fields': prep.get('quota_fields'),
+            'quota_violations': prep.get('quota_violations'),
+            'iteration_diversity_violations': prep.get('iteration_diversity_violations'),
+            'quota_snapshot_after': prep.get('quota_snapshot_after'),
+            'pair_diversity_snapshot_after': prep.get('pair_diversity_snapshot_after'),
+        },
+        'filtering': {
+            'final_bucket': final_bucket,
+            'original_bucket': row.get('bucket'),
+            'final_verdict': 'autoreject' if final_bucket == 'autoreject' else 'pass',
+            'ratings': ratings,
+            'category_details': {k: ratings.get(k) for k in SCORE_KEYS},
+            **counts,
+            'has_autoreject': counts['auto_reject_count'] > 0,
+            'has_at_least_3_borderline': counts['borderline_count'] >= 3,
+            'review_confidence': result.get('review_confidence'),
+            'short_rationale': result.get('short_rationale'),
+            'notable_failure_modes': result.get('notable_failure_modes'),
+            'model': row.get('model'),
+            'thresholds': row.get('thresholds'),
+            'evaluation_mode': row.get('evaluation_mode'),
+            'usage_metadata': row.get('usage_metadata'),
+            'elapsed_seconds': row.get('elapsed_seconds'),
+            'created_at': row.get('created_at'),
+            'raw_filter_row': row,
+        },
+    }
+
+
+def compact_files(included_mp4s: list[str]) -> dict[str, str | None]:
+    files: dict[str, str | None] = {
+        'raw_with_buffers': None,
+        'source_target': None,
+        'source': None,
+        'target': None,
+        'side_by_side': None,
+    }
+    for item in included_mp4s:
+        name = Path(item).name
+        if name.endswith('_raw-with-buffers.mp4'):
+            files['raw_with_buffers'] = item
+        elif name.endswith('_source-target.mp4'):
+            files['source_target'] = item
+        elif name.endswith('_source.mp4'):
+            files['source'] = item
+        elif name.endswith('_target.mp4'):
+            files['target'] = item
+        elif name.endswith('_side-by-side.mp4'):
+            files['side_by_side'] = item
+    return files
+
+
+def compact_prompt_summary(prompt_result: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(prompt_result, dict):
+        return {}
+    keep = [
+        'selected_actor_identity',
+        'selected_setting',
+        'selected_clothing',
+        'setting_family',
+        'clothing_family',
+        'is_fitness_setting',
+        'is_activewear',
+        'actor_appearance_family',
+        'dominant_top_color',
+        'dominant_bottom_color',
+        'background_complexity',
+        'stationary_background_items',
+    ]
+    return {k: prompt_result.get(k) for k in keep if k in prompt_result}
+
+
+def compact_motion_info(motion_info: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(motion_info, dict):
+        return {}
+    keep = [
+        'final_prepared_tensor',
+        'frames',
+        'raw_frames',
+        'split_frame',
+        'source_start_dup',
+        'target_start_dup',
+        'source_start_buffer',
+        'target_start_buffer',
+        'source_visible_start_frame',
+        'source_visible_end_frame',
+        'target_visible_start_frame',
+        'target_visible_end_frame',
+        'width',
+        'height',
+        'steps',
+        'motion_format',
+        'bbox',
+    ]
+    return {k: motion_info.get(k) for k in keep if k in motion_info}
+
+
+def slim_organized_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
+    echomotion = metadata.get('echomotion') or {}
+    prompt_result = echomotion.get('prompt_result')
+    filtering = metadata.get('filtering') or {}
+    slim_filtering = {
+        'final_bucket': filtering.get('final_bucket'),
+        'final_verdict': filtering.get('final_verdict'),
+        'ratings': filtering.get('ratings'),
+        'auto_reject_count': filtering.get('auto_reject_count'),
+        'borderline_count': filtering.get('borderline_count'),
+        'acceptable_count': filtering.get('acceptable_count'),
+        'has_autoreject': filtering.get('has_autoreject'),
+        'has_at_least_3_borderline': filtering.get('has_at_least_3_borderline'),
+        'review_confidence': filtering.get('review_confidence'),
+        'short_rationale': filtering.get('short_rationale'),
+        'notable_failure_modes': filtering.get('notable_failure_modes'),
+        'model': filtering.get('model'),
+        'usage_metadata': filtering.get('usage_metadata'),
+    }
+    return {
+        'motion_id': metadata.get('motion_id'),
+        'seed': metadata.get('seed'),
+        'variant': metadata.get('variant'),
+        'job_id': metadata.get('job_id'),
+        'files': compact_files(metadata.get('included_mp4s') or []),
+        'motionfix': metadata.get('motionfix'),
+        'echomotion': {
+            'prompt_json_path': echomotion.get('prompt_json_path'),
+            'detailed_prompt': echomotion.get('detailed_prompt'),
+            'prompt_summary': compact_prompt_summary(prompt_result),
+            'motion_info': compact_motion_info(echomotion.get('motion_info')),
+        },
+        'gemini_prompt_generation': {
+            'gemini_instruction_path': (metadata.get('gemini_prompt_generation') or {}).get('gemini_instruction_path'),
+            'quota_fields': (metadata.get('gemini_prompt_generation') or {}).get('quota_fields'),
+            'quota_violations': (metadata.get('gemini_prompt_generation') or {}).get('quota_violations'),
+            'iteration_diversity_violations': (metadata.get('gemini_prompt_generation') or {}).get('iteration_diversity_violations'),
+        },
+        'filtering': slim_filtering,
+    }
+
+
+def organize_filter_outputs(output_dir: Path, manifest_path: Path, rating_mode: str, preprocess_manifest: Path | None, keep_evidence: bool) -> None:
+    if not manifest_path.exists():
+        return
+    preprocess_rows = load_preprocess_rows(preprocess_manifest)
+    rows = [json.loads(l) for l in manifest_path.read_text(encoding='utf-8').splitlines() if l.strip()]
+    records: list[dict[str, Any]] = []
+    full_records: list[dict[str, Any]] = []
+    bucket_counts: dict[str, int] = {}
+    missing: list[dict[str, str]] = []
+    for row in rows:
+        if not row.get('video_path'):
+            continue
+        side_by_side = Path(row['video_path'])
+        if not side_by_side.exists():
+            missing.append({'video_path': str(side_by_side), 'reason': 'side_by_side_missing'})
+            continue
+        dest_dir = organized_bucket_dir(output_dir, row, rating_mode) / seed_folder_label(side_by_side)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        included: list[Path] = []
+        for src in sorted(side_by_side.parent.glob('*.mp4')):
+            dst = dest_dir / src.name
+            hardlink_or_copy(src, dst)
+            included.append(dst)
+        full_metadata = build_organized_metadata(row, dest_dir, included, preprocess_rows)
+        metadata = slim_organized_metadata(full_metadata)
+        base_label = seed_folder_label(side_by_side)
+        full_meta_path = dest_dir / f'{base_label}_metadata_full.json'
+        full_meta_path.write_text(json.dumps(full_metadata, indent=2, ensure_ascii=False), encoding='utf-8')
+        meta_path = dest_dir / f'{base_label}_metadata.json'
+        meta_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding='utf-8')
+        records.append(metadata)
+        full_records.append(full_metadata)
+        bucket = full_metadata['filtering']['final_bucket']
+        bucket_counts[bucket] = bucket_counts.get(bucket, 0) + 1
+
+    # Move sample folders under the pass/no-autoreject-at-most-2-borderline group if present.
+    samples = output_dir / 'borderline_count_samples'
+    if samples.exists():
+        new_samples = output_dir / 'pass/no-autoreject-at-most-2-borderline/borderline_count_samples'
+        if new_samples.exists():
+            shutil.rmtree(new_samples)
+        new_samples.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(samples), str(new_samples))
+
+    if not keep_evidence:
+        evidence = output_dir / 'evidence'
+        if evidence.exists():
+            shutil.rmtree(evidence)
+
+    # Remove old flat bucket MP4 copies. Keep directories because categorical pass/autoreject now contain seed folders.
+    for dirname in ['pass', 'manual_review', 'autoreject', 'accept', 'reject']:
+        d = output_dir / dirname
+        if not d.exists():
+            continue
+        for mp4 in d.glob('*.mp4'):
+            mp4.unlink()
+        if dirname == 'manual_review':
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+
+    with (output_dir / 'all_seed_metadata.jsonl').open('w', encoding='utf-8') as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    with (output_dir / 'all_seed_metadata_full.jsonl').open('w', encoding='utf-8') as f:
+        for rec in full_records:
+            f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    summary = {
+        'evaluated_rows': len(rows),
+        'organized_records': len(records),
+        'bucket_counts': bucket_counts,
+        'missing_seed_dirs': missing,
+        'preprocess_manifest': str(preprocess_manifest) if preprocess_manifest else None,
+        'metadata_files': {
+            'slim_jsonl': str(output_dir / 'all_seed_metadata.jsonl'),
+            'full_jsonl': str(output_dir / 'all_seed_metadata_full.jsonl'),
+        },
+    }
+    (output_dir / 'organization_summary.json').write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding='utf-8')
+    print(f'[organize] records={len(records)} buckets={bucket_counts} summary={output_dir / "organization_summary.json"}', flush=True)
+
+
 def load_existing_results(manifest_path: Path) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not manifest_path.exists():
@@ -419,12 +733,17 @@ def main() -> None:
     ap.add_argument('--end-seconds', type=float, default=1.5)
     ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--force', action='store_true')
+    ap.add_argument('--preprocess-manifest', type=Path, default=None, help='Optional preprocess manifest.jsonl used to enrich per-seed metadata JSON files.')
+    ap.add_argument('--keep-evidence', action='store_true', help='Keep temporary evidence clips/sheets instead of deleting them after organization.')
     args = ap.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     bucket_names = ['pass', 'manual_review', 'autoreject'] if args.rating_mode == 'categorical' else ['accept', 'manual_review', 'reject']
     for bucket in bucket_names:
         (args.output_dir / bucket).mkdir(exist_ok=True)
+    if args.rating_mode == 'categorical':
+        (args.output_dir / 'pass/no-autoreject-at-most-2-borderline').mkdir(parents=True, exist_ok=True)
+        (args.output_dir / 'pass/no-autoreject-at-least-3-borderline').mkdir(parents=True, exist_ok=True)
     manifest_path = args.output_dir / 'evaluation_manifest.jsonl'
 
     if args.selection == 'first-per-motion':
@@ -513,6 +832,7 @@ def main() -> None:
                     'categorical_borderline_manual_review_ge': args.categorical_borderline_manual_review_ge,
                     'categorical_low_confidence_autoreject': args.categorical_low_confidence_autoreject,
                 },
+                'rating_mode': args.rating_mode,
                 'evaluation_mode': {
                     'rating_mode': args.rating_mode,
                     'include_side_by_side': args.include_side_by_side,
@@ -545,6 +865,7 @@ def main() -> None:
     for row in rows:
         counts[row.get('bucket','manual_review')] = counts.get(row.get('bucket','manual_review'),0)+1
     print(f'[done] total_rows={len(rows)} buckets={counts} manifest={manifest_path}', flush=True)
+    organize_filter_outputs(args.output_dir, manifest_path, args.rating_mode, args.preprocess_manifest, args.keep_evidence)
 
 
 if __name__ == '__main__':

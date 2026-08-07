@@ -683,7 +683,7 @@ class GeminiRequestError(RuntimeError):
     pass
 
 
-def gemini_generate_json(api_key: str, model: str, parts: list[dict[str, Any]], retries: int, temperature: float) -> dict[str, Any]:
+def gemini_generate_json(api_key: str, model: str, parts: list[dict[str, Any]], retries: int, temperature: float, service_tier: str | None, timeout: int) -> dict[str, Any]:
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
     payload = {
         'contents': [{'role': 'user', 'parts': parts}],
@@ -692,12 +692,14 @@ def gemini_generate_json(api_key: str, model: str, parts: list[dict[str, Any]], 
             'responseMimeType': 'application/json',
         },
     }
+    if service_tier:
+        payload['service_tier'] = service_tier
     data = json.dumps(payload).encode('utf-8')
     last_error: Exception | None = None
     for attempt in range(retries + 1):
         request = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'}, method='POST')
         try:
-            with urllib.request.urlopen(request, timeout=240) as response:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
                 body = json.loads(response.read().decode('utf-8'))
             texts: list[str] = []
             for candidate in body.get('candidates', []):
@@ -846,6 +848,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument('--gemini-model', default='gemini-3.5-flash-lite')
     ap.add_argument('--gemini-retries', type=int, default=8)
     ap.add_argument('--gemini-temperature', type=float, default=0.7)
+    ap.add_argument('--gemini-service-tier', default=None, choices=['standard', 'flex', 'priority'], help='Optional Gemini service tier. Use flex for lower-cost synchronous requests.')
+    ap.add_argument('--gemini-timeout', type=int, default=900, help='Per-request Gemini timeout in seconds. Flex can queue, so this should be longer than standard.')
     ap.add_argument('--avoid-prompts-from', nargs='*', type=Path, default=[], help='Prior run dirs, manifest.jsonl files, or prompt dirs whose choices should be sent to Gemini as exclusions.')
     ap.add_argument('--max-prior-prompts', type=int, default=80, help='Maximum prior prompts to summarize as exclusions from --avoid-prompts-from.')
     ap.add_argument('--enforce-diversity-quotas', action='store_true', help='Enable batch-level diversity quota checks and Gemini retries. Default off.')
@@ -1013,7 +1017,8 @@ def main() -> None:
                 if not args.dry_run:
                     attempt_parts = list(parts)
                     for quota_attempt in range(args.quota_retries + 1):
-                        prompt_result = gemini_generate_json(api_key, args.gemini_model, attempt_parts, args.gemini_retries, args.gemini_temperature)
+                        service_tier = None if args.gemini_service_tier in {None, 'standard'} else args.gemini_service_tier
+                        prompt_result = gemini_generate_json(api_key, args.gemini_model, attempt_parts, args.gemini_retries, args.gemini_temperature, service_tier, args.gemini_timeout)
                         if 'prompt' not in prompt_result:
                             raise SystemExit(f'Gemini JSON for {pair_id} {iter_label} did not contain prompt: {prompt_result}')
                         quota_fields = classify_quota_fields(prompt_result)

@@ -272,6 +272,8 @@ Motion/tensor/framing controls:
 --max-scale 0.38
 --center-xy / --no-center-xy
 --force
+--preprocess-manifest PATH
+--keep-evidence
 --dry-run
 ```
 
@@ -394,7 +396,7 @@ Main script:
 filter_echomotion_outputs_with_gemini.py
 ```
 
-Purpose: evaluate generated EchoMotion source-target examples with Gemini/VLM review and copy each side-by-side MP4 into a provisional quality bucket.
+Purpose: evaluate generated EchoMotion source-target examples with Gemini/VLM review and organize each generation into a provisional quality bucket.
 
 Current recommended mode is **categorical**, not numeric. Each video is rated in six categories:
 
@@ -428,15 +430,15 @@ else if confidence is below threshold -> manual_review
 else -> pass
 ```
 
-The output buckets are:
+The organized output buckets are:
 
 ```text
-pass/
-manual_review/
+pass/no-autoreject-at-most-2-borderline/
+pass/no-autoreject-at-least-3-borderline/
 autoreject/
 ```
 
-Only the side-by-side MP4 is copied into the bucket folders, even though Gemini receives source-only, target-only, and optionally side-by-side evidence. This keeps filtering outputs easier to inspect.
+Each bucket contains one folder per seed/generation. That seed folder contains hardlinked copies of the existing MP4 artifacts: raw pre-buffer-removal video, post-buffer source-target concat, source-only, target-only, and side-by-side MP4s. It also contains a compact per-seed metadata JSON plus a full archival metadata JSON.
 
 ### Filtering Inputs And Outputs
 
@@ -451,13 +453,17 @@ Output:
 ```text
 evaluation_manifest.jsonl
 selected_videos.txt
-pass/*.mp4
-manual_review/*.mp4
-autoreject/*.mp4
-evidence/                  optional clips/frame sheets when requested
+autoreject/<seed_job_id>/*.mp4
+pass/no-autoreject-at-most-2-borderline/<seed_job_id>/*.mp4
+pass/no-autoreject-at-least-3-borderline/<seed_job_id>/*.mp4
+pass/no-autoreject-at-most-2-borderline/borderline_count_samples/
+all_seed_metadata.jsonl         compact metadata, one JSON object per line
+all_seed_metadata_full.jsonl    archival metadata, one JSON object per line
+organization_summary.json
+evidence/                      optional temporary clips/frame sheets; deleted by default after organization
 ```
 
-The `evaluation_manifest.jsonl` stores the raw Gemini response, selected bucket, model, token usage metadata when available, thresholds, and evidence mode. This means thresholds can be analyzed later without relying only on copied folders.
+The `evaluation_manifest.jsonl` stores the raw Gemini response, selected bucket, model, token usage metadata when available, thresholds, and evidence mode. The post-organization `*_metadata.json` files are compact per-seed records intended for day-to-day inspection and downstream indexing. The matching `*_metadata_full.json` files preserve the verbose archival per-seed record, including the raw filter row, fuller motion metadata, and fuller prompt-generation metadata. The combined metadata is written only as JSONL for scalability: `all_seed_metadata.jsonl` is compact, and `all_seed_metadata_full.jsonl` is archival.
 
 ### Important Filtering Arguments
 
@@ -475,6 +481,8 @@ The `evaluation_manifest.jsonl` stores the raw Gemini response, selected bucket,
 --include-end-sheets
 --end-seconds FLOAT
 --force
+--preprocess-manifest PATH
+--keep-evidence
 --dry-run
 ```
 
@@ -524,7 +532,9 @@ For a smaller calibration pass, use `--selection first-per-motion` and a modest 
 - `gemini-3.6-flash` performed better than lighter models in the small calibration tests, but it is more expensive.
 - Videos with several borderline categories should usually be manually reviewed even if they are not automatic rejects.
 - Hand artifacts are separated from global flicker because hand/finger instability is a known weak spot in this pipeline.
-- The script is resumable: existing rows in `evaluation_manifest.jsonl` are reused unless `--force` is passed.
+- The script is resumable: existing rows in `evaluation_manifest.jsonl` are reused unless `--force
+--preprocess-manifest PATH
+--keep-evidence` is passed.
 
 ## Resume, Locks, And Failure Behavior
 

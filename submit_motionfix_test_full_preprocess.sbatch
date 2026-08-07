@@ -18,7 +18,9 @@ python /home/jn576/SVGVideo/prepare_motionfix_echomotion_preprocess.py \
   --iterations-per-pair 3 \
   --selection-seed 20260806 \
   --output-dir "$OUT" \
-  --gemini-model gemini-3.5-flash-lite \
+  --gemini-model gemini-3.1-flash-lite \
+  --gemini-service-tier flex \
+  --gemini-timeout 900 \
   --gemini-retries 8 \
   --gemini-temperature 0.7 \
   --enforce-diversity-quotas \
