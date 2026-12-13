@@ -1,0 +1,15 @@
+.env
+.env.*
+.venv*/
+__pycache__/
+*.py[cod]
+/EchoMotion/
+/MotionFix/
+/work/
+*.mp4
+*.npy
+*.npz
+*.pt
+*.pth
+*.pth.tar
+*.safetensors

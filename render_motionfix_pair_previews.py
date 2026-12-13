@@ -13,8 +13,8 @@ from pathlib import Path
 
 import joblib
 
-ROOT = Path('/home/jn576/SVGVideo')
-MOTIONFIX = ROOT / 'MotionFix'
+ROOT = Path(__file__).resolve().parent
+MOTIONFIX = Path(os.environ.get('MOTIONFIX_DIR', ROOT / 'MotionFix')).resolve()
 sys.path.insert(0, str(MOTIONFIX))
 
 from src.model.utils.tools import pack_to_render

@@ -1,0 +1,233 @@
+diff --git a/configs/echomotion_wan5b_config.py b/configs/echomotion_wan5b_config.py
+index 0b6eab1..d794290 100644
+--- a/configs/echomotion_wan5b_config.py
++++ b/configs/echomotion_wan5b_config.py
+@@ -19 +19 @@ os.environ.update({
+-H, W, T = 1280, 704, 121
++H, W, T = 1280, 704, 81
+diff --git a/generate.py b/generate.py
+index e2d29d5..877ffd5 100644
+--- a/generate.py
++++ b/generate.py
+@@ -13,0 +14,6 @@ from tqdm import tqdm
++if torch.cuda.is_available():
++    torch.backends.cuda.enable_cudnn_sdp(False)
++    torch.backends.cuda.enable_flash_sdp(True)
++    torch.backends.cuda.enable_mem_efficient_sdp(True)
++    torch.backends.cuda.enable_math_sdp(True)
++
+@@ -150,0 +157,35 @@ def _parse_args():
++    parser.add_argument(
++        '--height',
++        default=None,
++        type=int,
++        help='optional output height override; must be divisible by 32'
++    )
++    parser.add_argument(
++        '--width',
++        default=None,
++        type=int,
++        help='optional output width override; must be divisible by 32'
++    )
++    parser.add_argument(
++        '--frames',
++        default=None,
++        type=int,
++        help='optional output frame count override; should be 4n+1'
++    )
++    parser.add_argument(
++        '--steps',
++        default=None,
++        type=int,
++        help='optional denoising step count override'
++    )
++    parser.add_argument(
++        '--denoise_checkpoint',
++        default=None,
++        help='optional checkpoint path for resuming motion_to_video denoising'
++    )
++    parser.add_argument(
++        '--denoise_checkpoint_interval',
++        default=1,
++        type=int,
++        help='save motion_to_video denoising checkpoint every N steps'
++    )
+@@ -171,0 +213,20 @@ if __name__ == "__main__":
++    if (args.height is None) ^ (args.width is None):
++        raise ValueError("--height and --width must be provided together")
++    if args.height is not None:
++        if args.height % 32 != 0 or args.width % 32 != 0:
++            raise ValueError("--height and --width must be divisible by 32")
++        cfg.H, cfg.W = args.height, args.width
++        logging.info(f"Using explicit output size: {cfg.H}x{cfg.W}")
++    if args.frames is not None:
++        if args.frames <= 0:
++            raise ValueError("--frames must be positive")
++        if (args.frames - 1) % 4 != 0:
++            raise ValueError("--frames must satisfy frames = 4n + 1")
++        cfg.T = args.frames
++        logging.info(f"Using explicit frame count: {cfg.T}")
++    if args.steps is not None:
++        if args.steps <= 0:
++            raise ValueError("--steps must be positive")
++        cfg.sample_steps = args.steps
++        logging.info(f"Using explicit sample steps: {cfg.sample_steps}")
++
+@@ -281,2 +342,3 @@ if __name__ == "__main__":
+-    state_dict = torch.load(cfg.checkpoint_path, map_location='cpu')
+-    status = model.load_state_dict(state_dict, strict=True)
++    state_dict = torch.load(cfg.checkpoint_path, map_location='cpu', mmap=True)
++    status = model.load_state_dict(state_dict, strict=True, assign=True)
++    del state_dict
+@@ -284 +346 @@ if __name__ == "__main__":
+-    model = model.to(device).eval()
++    model = model.to(device=device, dtype=cfg.param_dtype).eval()
+@@ -451,0 +514,20 @@ if __name__ == "__main__":
++                denoise_checkpoint = args.denoise_checkpoint
++                start_step = 0
++                if denoise_checkpoint and os.path.exists(denoise_checkpoint):
++                    ckpt = torch.load(denoise_checkpoint, map_location=device)
++                    expected = {
++                        'seed': current_seed,
++                        'input_motion': args.input_motion,
++                        'prompt': args.prompt,
++                        'frames': cfg.T,
++                        'height': cfg.H,
++                        'width': cfg.W,
++                        'steps': cfg.sample_steps,
++                    }
++                    for key, value in expected.items():
++                        if ckpt.get(key) != value:
++                            raise ValueError(f"Denoise checkpoint mismatch for {key}: {ckpt.get(key)!r} != {value!r}")
++                    latents[j] = ckpt['latent'].to(device=device, dtype=latents[j].dtype)
++                    start_step = int(ckpt.get('next_step', 0))
++                    logging.info(f"Resuming denoising from step {start_step}/{len(timesteps)} using {denoise_checkpoint}")
++
+@@ -452,0 +535,2 @@ if __name__ == "__main__":
++                    if i < start_step:
++                        continue
+@@ -479,0 +564,15 @@ if __name__ == "__main__":
++
++                    if denoise_checkpoint and ((i + 1) % max(1, args.denoise_checkpoint_interval) == 0 or (i + 1) == len(timesteps)):
++                        tmp_checkpoint = denoise_checkpoint + '.tmp'
++                        torch.save({
++                            'latent': latents[j].detach().cpu(),
++                            'next_step': i + 1,
++                            'seed': current_seed,
++                            'prompt': args.prompt,
++                            'input_motion': args.input_motion,
++                            'frames': cfg.T,
++                            'height': cfg.H,
++                            'width': cfg.W,
++                            'steps': cfg.sample_steps,
++                        }, tmp_checkpoint)
++                        os.replace(tmp_checkpoint, denoise_checkpoint)
+@@ -488,0 +588,17 @@ if __name__ == "__main__":
++            latent_file = save_file.replace('.mp4', '_latent_x0.pt')
++            torch.save({
++                'x0': x0.detach().cpu(),
++                'seed': current_seed,
++                'prompt': args.prompt,
++                'input_motion': args.input_motion,
++                'frames': cfg.T,
++                'height': cfg.H,
++                'width': cfg.W,
++            }, latent_file)
++            logging.info(f"Saved latent checkpoint to {latent_file}")
++            try:
++                del model, t5, context, context_null, context_null_motion
++            except NameError:
++                pass
++            torch.cuda.empty_cache()
++            logging.info("Freed DiT/text state before VAE decode")
+@@ -499,13 +615,20 @@ if __name__ == "__main__":
+-
+-            save_file_motion = out_name + f'_conditional_motion_{current_seed}_{motion_basename}_{args.prompt[:60].replace(" ", "_").replace(",", "_")}.mp4'
+-            motion_vis_during_validation(motion_data=motion0, 
+-                                            output_dir=None, 
+-                                            H=cfg.H, W=cfg.W,
+-                                            fps=24,
+-                                            motion_name=None,
+-                                            device=motion0.device,
+-                                            verbose=True,
+-                                            output_video_path= save_file_motion,
+-                                            zero_trans=cfg.fetch_local_motion,
+-                                            is_6d=True,
+-                                            use_shape=cfg.use_shape)
++            if args.denoise_checkpoint and os.path.exists(args.denoise_checkpoint):
++                os.remove(args.denoise_checkpoint)
++                logging.info(f"Removed completed denoise checkpoint {args.denoise_checkpoint}")
++
++            smpl_path = 'extract_motion/CameraHMR/data/models/SMPL/SMPL_NEUTRAL.pkl'
++            if os.path.exists(smpl_path):
++                save_file_motion = out_name + f'_conditional_motion_{current_seed}_{motion_basename}_{args.prompt[:60].replace(" ", "_").replace(",", "_")}.mp4'
++                motion_vis_during_validation(motion_data=motion0,
++                                                output_dir=None,
++                                                H=cfg.H, W=cfg.W,
++                                                fps=24,
++                                                motion_name=None,
++                                                device=motion0.device,
++                                                verbose=True,
++                                                output_video_path= save_file_motion,
++                                                zero_trans=cfg.fetch_local_motion,
++                                                is_6d=True,
++                                                use_shape=cfg.use_shape)
++            else:
++                logging.warning(f"Skipping motion visualization because {smpl_path} is missing")
+diff --git a/models/attention.py b/models/attention.py
+index 198d55b..f6556cb 100644
+--- a/models/attention.py
++++ b/models/attention.py
+@@ -1,0 +2 @@ import torch
++import torch.nn.functional as F
+@@ -7 +8 @@ try:
+-except ModuleNotFoundError:
++except (ModuleNotFoundError, ImportError):
+@@ -11 +12 @@ except ModuleNotFoundError:
+-    except ModuleNotFoundError:
++    except (ModuleNotFoundError, ImportError):
+@@ -101,2 +102 @@ def flash_attention(
+-    else:
+-        assert(FLASH_VER==2)
++    elif FLASH_VER == 2:
+@@ -120,0 +121,22 @@ def flash_attention(
++    else:
++        outs = []
++        q_offset = 0
++        k_offset = 0
++        for q_len, k_len in zip(q_lens.tolist(), k_lens.tolist()):
++            qi = q[q_offset:q_offset + q_len].transpose(0, 1).unsqueeze(0)
++            ki = k[k_offset:k_offset + k_len].transpose(0, 1).unsqueeze(0)
++            vi = v[k_offset:k_offset + k_len].transpose(0, 1).unsqueeze(0)
++            if qi.size(1) != ki.size(1):
++                repeat = qi.size(1) // ki.size(1)
++                ki = ki.repeat_interleave(repeat, dim=1)
++                vi = vi.repeat_interleave(repeat, dim=1)
++            yi = F.scaled_dot_product_attention(
++                qi, ki, vi,
++                dropout_p=dropout_p if torch.is_grad_enabled() else 0.0,
++                is_causal=causal,
++                scale=softmax_scale,
++            )
++            outs.append(yi.squeeze(0).transpose(0, 1))
++            q_offset += q_len
++            k_offset += k_len
++        x = torch.cat(outs, dim=0).unflatten(0, (b, lq))
+@@ -124 +145,0 @@ def flash_attention(
+-
+diff --git a/models/echomotion.py b/models/echomotion.py
+index 78b3ab4..f76d1b4 100644
+--- a/models/echomotion.py
++++ b/models/echomotion.py
+@@ -1233,3 +1233,3 @@ class EchoMotion_DiT(nn.Module):
+-            rope_params(128, d - 4 * (d // 6), theta=10000),
+-            rope_params(128, 2 * (d // 6), theta=10000),
+-            rope_params(128, 2 * (d // 6), theta=10000)
++            rope_params(512, d - 4 * (d // 6), theta=10000),
++            rope_params(512, 2 * (d // 6), theta=10000),
++            rope_params(512, 2 * (d // 6), theta=10000)
+@@ -1239,2 +1239,2 @@ class EchoMotion_DiT(nn.Module):
+-            rope_params(128, d - 4 * (d // 6), theta=10000, stride=0.25, start_idx=0), # frame wise syncronized
+-            rope_params(128, 4 * (d // 6), theta=10000, stride=1, start_idx=128), # motion space position encoding
++            rope_params(512, d - 4 * (d // 6), theta=10000, stride=0.25, start_idx=0), # frame wise syncronized
++            rope_params(512, 4 * (d // 6), theta=10000, stride=1, start_idx=128), # motion space position encoding

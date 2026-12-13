@@ -6,21 +6,60 @@ set -euo pipefail
 # then splits each concatenated source-target MP4 into source, target, and side-by-side MP4s.
 # Safe to rerun: completed final outputs are skipped; interrupted denoising resumes from per-job checkpoints.
 
-ROOT="${ROOT:-/home/jn576/SVGVideo}"
-ECHOMOTION="$ROOT/EchoMotion"
-PYTHON_BIN="${PYTHON_BIN:-$ROOT/synthetic-ground-truth/echomotion-venv/bin/python}"
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ECHOMOTION="$(realpath "${ECHOMOTION_DIR:-$ROOT/EchoMotion}")"
+PYTHON_BIN="$(command -v "${PYTHON_BIN:-python}")"
+PYTHON_BIN="$(realpath -s "$PYTHON_BIN")"
 GENERATE_PY="$ECHOMOTION/generate.py"
+
+resolve_ffmpeg() {
+  if [[ -n "${FFMPEG_BIN:-}" && -x "${FFMPEG_BIN}" ]]; then
+    printf '%s
+' "$FFMPEG_BIN"
+    return 0
+  fi
+  if command -v ffmpeg >/dev/null 2>&1; then
+    command -v ffmpeg
+    return 0
+  fi
+  local imageio_candidate
+  imageio_candidate="$($PYTHON_BIN - <<'PYFFMPEG' 2>/dev/null || true
+try:
+    import imageio_ffmpeg
+    print(imageio_ffmpeg.get_ffmpeg_exe())
+except Exception:
+    pass
+PYFFMPEG
+)"
+  if [[ -n "$imageio_candidate" && -x "$imageio_candidate" ]]; then
+    printf '%s
+' "$imageio_candidate"
+    return 0
+  fi
+  for candidate in "${CONDA_PREFIX:-}/bin/ffmpeg" "/usr/bin/ffmpeg" "/usr/local/bin/ffmpeg"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      printf '%s
+' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+FFMPEG_BIN="$(resolve_ffmpeg || true)"
+if [[ "${BUILD_ONLY:-0}" != "1" && -z "$FFMPEG_BIN" ]]; then
+  echo "ffmpeg not found. Install ffmpeg, load the ffmpeg module, or set FFMPEG_BIN=/path/to/ffmpeg." >&2
+  exit 127
+fi
 
 if [[ -n "${BATCH_DIRS:-}" ]]; then
   read -r -a BATCH_DIRS_DEFAULT <<< "$BATCH_DIRS"
 else
-  BATCH_DIRS_DEFAULT=(
-    "$ECHOMOTION/outputs/motion_to_video/preprocess_batch_004"
-    "$ECHOMOTION/outputs/motion_to_video/preprocess_batch_005"
-  )
+  BATCH_DIRS_DEFAULT=("$ROOT/work/prepared")
 fi
 
-OUT_DIR="${OUT_DIR:-$ECHOMOTION/outputs/motion_to_video/preprocess_batch_004_005_echomotion_40x3}"
+OUT_DIR="${OUT_DIR:-$ROOT/work/generated}"
+OUT_DIR="$(realpath -m "$OUT_DIR")"
 LOG_DIR="$OUT_DIR/logs"
 JOBS_JSONL="$OUT_DIR/jobs.jsonl"
 STATUS_DIR="$OUT_DIR/status"
@@ -39,10 +78,12 @@ DEFAULT_STEPS="${DEFAULT_STEPS:-75}"
 CRF="${CRF:-18}"
 DENOISE_CKPT_INTERVAL="${DENOISE_CKPT_INTERVAL:-1}"
 STAGGER_SECONDS="${STAGGER_SECONDS:-90}"
-EXPECTED_PROMPTS="${EXPECTED_PROMPTS:-40}"
+export EXPECTED_PROMPTS="${EXPECTED_PROMPTS:-0}"
 ALLOW_PARTIAL="${ALLOW_PARTIAL:-0}"
 
-if [[ -n "${GPUS:-}" ]]; then
+if [[ "${BUILD_ONLY:-0}" == "1" ]]; then
+  GPU_ARRAY=(planning)
+elif [[ -n "${GPUS:-}" ]]; then
   read -r -a GPU_ARRAY <<< "$GPUS"
 elif [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
   IFS=',' read -r -a GPU_ARRAY <<< "$CUDA_VISIBLE_DEVICES"
@@ -100,6 +141,14 @@ for batch_dir in batch_dirs:
         motion = motion_info.get('final_prepared_tensor') or motion_info.get('bbox_tensor')
         if not prompt or not motion:
             continue
+        if not Path(motion).is_file():
+            raise SystemExit(f'Prepared tensor missing: {motion}')
+        seed_overrides = row.get('generation_seeds') or row.get('seeds')
+        if seed_overrides is not None:
+            if isinstance(seed_overrides, int):
+                seed_overrides = [seed_overrides]
+            else:
+                seed_overrides = [int(x) for x in seed_overrides]
         pair_id = str(row['pair_id'])
         iteration = int(row.get('iteration') or 1)
         batch_name = batch_dir.name
@@ -131,7 +180,7 @@ for batch_dir in batch_dirs:
             'edit_slug': slug(edit, 54),
             'prompt': prompt,
             'prompt_json_path': row.get('prompt_json_path'),
-            'input_motion': str(Path(motion)),
+            'input_motion': str(Path(motion).resolve()),
             'motion_basename': Path(motion).stem,
             'frames': frames,
             'split_frame': split_frame,
@@ -146,6 +195,7 @@ for batch_dir in batch_dirs:
             'width': width,
             'height': height,
             'steps': steps,
+            'seed_overrides': seed_overrides,
         })
 
 if not prompt_rows:
@@ -162,7 +212,9 @@ seed_cache = {}
 def row_seeds(row):
     key = (row['batch'], row['pair_id'], row['prompt_iteration'])
     if key not in seed_cache:
-        if explicit_seeds:
+        if row.get('seed_overrides'):
+            seed_cache[key] = row['seed_overrides']
+        elif explicit_seeds:
             seed_cache[key] = explicit_seeds
         else:
             base_key = f"{row['batch']}:{row['pair_id']}:v{row['prompt_iteration']:02d}:{row['edit_slug']}"
@@ -199,9 +251,11 @@ for seed_slot in range(1, max_seed_slots + 1):
             })
 
 jobs_path.parent.mkdir(parents=True, exist_ok=True)
-with jobs_path.open('w', encoding='utf-8') as f:
+tmp_jobs_path = jobs_path.with_name(f'{jobs_path.name}.tmp.{__import__("os").getpid()}')
+with tmp_jobs_path.open('w', encoding='utf-8') as f:
     for job in jobs:
         f.write(json.dumps(job, ensure_ascii=False) + '\n')
+__import__('os').replace(tmp_jobs_path, jobs_path)
 
 ids = sorted({r['pair_id'] for r in prompt_rows})
 print(f'[build_jobs] prompts={len(prompt_rows)} seeds_per_prompt={len(jobs)//len(prompt_rows)} jobs={len(jobs)} ids={" ".join(ids)}')
@@ -298,7 +352,8 @@ from pathlib import Path
 job = json.loads(sys.argv[1])
 out_dir = Path(sys.argv[2])
 pattern = f"_seed42_motion_to_video{job['seed']}_{job['motion_basename']}_{job['prompt_prefix']}*.mp4"
-hits = sorted(out_dir.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+from glob import escape
+hits = sorted(out_dir.glob(escape(pattern[:-5]) + "*.mp4"), key=lambda p: p.stat().st_mtime, reverse=True)
 print(hits[0] if hits else '')
 FINDOUTPY
 }
@@ -340,22 +395,22 @@ postprocess_job() {
   fi
 
   if [[ ! -s "$src" ]]; then
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_full" \
+    "$FFMPEG_BIN" -nostdin -hide_banner -loglevel error -y -i "$raw_full" \
       -vf "$source_vf" \
       -an -c:v libx264 -crf "$CRF" -pix_fmt yuv420p "$src"
   fi
   if [[ ! -s "$tgt" ]]; then
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$raw_full" \
+    "$FFMPEG_BIN" -nostdin -hide_banner -loglevel error -y -i "$raw_full" \
       -vf "$target_vf" \
       -an -c:v libx264 -crf "$CRF" -pix_fmt yuv420p "$tgt"
   fi
   if [[ ! -s "$full" || "$raw_full" == "$full" ]]; then
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$src" -i "$tgt" \
+    "$FFMPEG_BIN" -nostdin -hide_banner -loglevel error -y -i "$src" -i "$tgt" \
       -filter_complex '[0:v]setpts=PTS-STARTPTS[v0];[1:v]setpts=PTS-STARTPTS[v1];[v0][v1]concat=n=2:v=1:a=0[v]' \
       -map '[v]' -an -c:v libx264 -crf "$CRF" -pix_fmt yuv420p -movflags +faststart "$full"
   fi
   if [[ ! -s "$sbs" ]]; then
-    ffmpeg -nostdin -hide_banner -loglevel error -y -i "$src" -i "$tgt" \
+    "$FFMPEG_BIN" -nostdin -hide_banner -loglevel error -y -i "$src" -i "$tgt" \
       -filter_complex '[0:v]setpts=PTS-STARTPTS[left];[1:v]setpts=PTS-STARTPTS[right];[left][right]hstack=inputs=2[v]' \
       -map '[v]' -an -c:v libx264 -crf "$CRF" -pix_fmt yuv420p "$sbs"
   fi
@@ -432,7 +487,7 @@ run_one_job() {
   if [[ ! -s "$raw_full" && ! -s "$full" ]]; then
     generated=$(find_generated_output "$line")
     if [[ -n "$generated" && -s "$generated" ]]; then
-      ffmpeg -nostdin -hide_banner -loglevel error -y -i "$generated" \
+      "$FFMPEG_BIN" -nostdin -hide_banner -loglevel error -y -i "$generated" \
         -c:v libx264 -crf "$CRF" -pix_fmt yuv420p -movflags +faststart "$raw_full"
       rm -f "$generated"
     else
@@ -461,7 +516,7 @@ run_one_job() {
         touch "$fail_marker"
         return 1
       fi
-      ffmpeg -nostdin -hide_banner -loglevel error -y -i "$generated" \
+      "$FFMPEG_BIN" -nostdin -hide_banner -loglevel error -y -i "$generated" \
         -c:v libx264 -crf "$CRF" -pix_fmt yuv420p -movflags +faststart "$raw_full"
       rm -f "$generated"
     fi
@@ -505,7 +560,7 @@ if [[ "$TOTAL_JOBS" -lt 1 ]]; then
 fi
 
 if [[ "$EXPECTED_PROMPTS" != "0" && "$TOTAL_PROMPTS" != "$EXPECTED_PROMPTS" && "$ALLOW_PARTIAL" != "1" ]]; then
-  echo "[launch] refusing partial batch: prompts=$TOTAL_PROMPTS expected=$EXPECTED_PROMPTS. Re-run after preprocess_batch_005 finishes, or set ALLOW_PARTIAL=1." >&2
+  echo "[launch] refusing partial batch: prompts=$TOTAL_PROMPTS expected=$EXPECTED_PROMPTS. Wait for preprocessing to finish, or set ALLOW_PARTIAL=1." >&2
   echo "[launch] wrote $JOBS_JSONL for inspection." >&2
   exit 2
 fi
