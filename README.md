@@ -1,10 +1,8 @@
 # MotionVE benchmark generation
 
-MotionVE evaluates text-driven human motion editing in video. Each of its 150 curated triplets contains a source video, a natural-language edit instruction, and a matched target video. The instructions cover changes to posture, active limbs, trajectory, speed, and timing. The matched target provides a reference for evaluating the intended motion change alongside preservation of the source video's appearance.
+Editing a human performance with a text instruction like “raise the arm higher” or “hold the gesture longer” requires changing specific movements while preserving the person’s identity, appearance, surroundings, and movements unaffected by the edit. Paired videos for evaluating these edits are scarce because recording two performances that differ only in the requested motion is difficult. **MotionVE** addresses this gap with matched target videos that provide a reference for evaluating both motion fidelity and preservation of the source video’s visual details.
 
-The benchmark builds on captured motion pairs from the MotionFix test split. EchoMotion renders both motions in one pass under a shared scene prompt to preserve actor identity, clothing, lighting, and background. After removing startup and transition buffers, we extract the source and target clips. Automated visual screening and independent review by two annotators yielded the final 150 triplets. Reviewers revised instructions when needed to describe the observed motion change.
-
-This repository reproduces candidate generation through clip extraction. The curated benchmark and its final instructions are separate from the generation recipe.
+We build MotionVE from human-annotated 3D motion pairs in the MotionFix test split. To keep the actor and scene consistent across the edit, we use EchoMotion to render the source and target motions as a single video, then split it into two clips. Automated screening and independent review by two annotators yielded 150 triplets, each comprising a source video, a textual edit instruction, and a matched target video. This repository provides the code and saved recipe for reproducing the candidate videos before review.
 
 ## Setup
 
