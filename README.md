@@ -1,6 +1,10 @@
 # MotionVE benchmark generation
 
-Generate matched source and target RGB clips with a MotionFix edit instruction. The pipeline converts MotionFix SMPL-H motion into EchoMotion conditioning, renders a single concatenated sequence, discards startup and transition buffers, and extracts both clips. The repository covers candidate creation through video postprocessing. The automated quality screen and human selection follow this stage.
+MotionVE evaluates text-driven human motion editing in video. Each of its 150 curated triplets contains a source video, a natural-language edit instruction, and a matched target video. The instructions cover changes to posture, active limbs, trajectory, speed, and timing. The matched target provides a reference for evaluating the intended motion change alongside preservation of the source video's appearance.
+
+The benchmark builds on captured motion pairs from the MotionFix test split. EchoMotion renders both motions in one pass under a shared scene prompt to preserve actor identity, clothing, lighting, and background. After removing startup and transition buffers, we extract the source and target clips. Automated visual screening and independent review by two annotators yielded the final 150 triplets. Reviewers revised instructions when needed to describe the observed motion change.
+
+This repository reproduces candidate generation through clip extraction. The curated benchmark and its final instructions are separate from the generation recipe.
 
 ## Setup
 
@@ -33,7 +37,21 @@ GPUS=0 BATCH_DIRS=work/smoke/prepared OUT_DIR=work/smoke/generated \
   bash run_echomotion_generation_from_preprocess.sh
 ```
 
-For all candidates, run `python replay_recipe.py --output-dir work/prepared`, then run the shell script with its default directories. Set `GPUS="0 1"` to use multiple visible GPUs. `--ids 000721` replays just that motion. Use separate output directories for separate recipes or subsets. Rerun an interrupted generation with the same settings to reuse completed outputs and denoising checkpoints.
+### Start rendering
+
+With the dependencies activated and a GPU allocated, run this single command from the repo root to prepare and render the full saved recipe:
+
+```bash
+python replay_recipe.py && bash run_echomotion_generation_from_preprocess.sh
+```
+
+If you already have a prepared manifest under `work/prepared`, start rendering directly:
+
+```bash
+bash run_echomotion_generation_from_preprocess.sh
+```
+
+The Python script prepares the motion tensors and manifest. The shell script starts EchoMotion rendering and extracts the clips. For a smaller run, use the smoke example above or pass `--ids 000721` to the Python script. Set `GPUS="0 1"` on the shell command to use multiple visible GPUs. Use separate output directories for separate recipes or subsets. Rerun an interrupted generation with the same settings to reuse completed outputs and denoising checkpoints.
 
 `jobs.jsonl` records the motion ID, instruction, scene prompt, seed, and relative output directory for every candidate. Each output directory contains clips ending in `_source.mp4` and `_target.mp4`, along with concatenated and side-by-side previews. The recipe describes candidates before review. The final curated 150 triplets and review decisions are separate deliverables.
 
@@ -55,7 +73,7 @@ The prompt model defaults to Gemini 3.5 Flash-Lite and can be overridden with `-
 
 ## Reference settings
 
-- Prompt variants request a stable actor, outfit, setting, and camera across both motions. The live workflow retries prompt generations that exceed diversity quotas.
-- Each motion begins with at least eight repeated initial poses. The planner adds any extra copies needed to make the concatenated frame count satisfy `T % 4 == 1`. The manifest records the exact retained frame intervals.
-- One scale applies across both sequences. Take the minimum over the three ratios of target span to joint bounding-box span, multiplied by 0.90, then clamp to [0.30, 0.38]. Target spans are (0.70, 9.00, 0.55). Centering uses the initial anchor along the first two axes.
-- The production recipe uses portrait 832 × 1216 output at 24 fps and 75 inference steps.
+- **Actor and scene diversity.** Gemini receives source and target SMPL previews, numerical pose sequences, and the MotionFix edit instruction. Each prompt describes the actor and clothing, the environment and lighting, and a fixed camera framed to show the full body. The live workflow targets batch caps of 15% for fitness settings and for each clothing or setting family, and 20% for activewear. It retries prompts that exceed these quotas.
+- **Motion representation.** We convert MotionFix axis-angle rotations to 6D rotations and extend the 22 body joints to 24 with two hand proxy joints. Each proxy extends the forearm past the wrist, and its trajectory is smoothed over time. We align the sequence using its initial orientation.
+- **Framing.** We compute a joint bounding box over the concatenated sequence. For each axis, we divide its target span by its measured span and multiply by 0.90. We select the smallest candidate and clamp it to [0.30, 0.38]. The target spans are (0.70, 9.00, 0.55). Both motions share the same uniform scale, and centering uses the initial anchor along the first two axes.
+- **Synthesis and trimming.** EchoMotion uses a 5B dual-modality diffusion transformer, a Wan 2.2 VAE, and a UMT5-XXL text encoder. Production renders use 832 × 1216 pixels at 24 fps and 75 inference steps, with three to four saved seeds per prompt. Each segment starts with at least eight copies of its initial pose, with additional copies as needed to satisfy T = 4n + 1. The manifest records the frame intervals used to remove the buffers and extract the clips.
