@@ -1,4 +1,4 @@
-# MotionVE benchmark generation
+# MotionVE Benchmark Generation
 
 Editing human motion in video aims to change a person's movement according to a text instruction while preserving identity, scene content, and unaffected aspects of motion. Presently, evaluating such edits is a difficult task because source and target videos that differ only in the requested movement are challenging to capture. To address this gap, we present the **MotionVE** benchmark, a dataset that provides matched video pairs rendered from motion capture, giving researchers a reference performance for assessing whether an edit follows the instruction while simultaneously preserving the visual details of the source video.
 
