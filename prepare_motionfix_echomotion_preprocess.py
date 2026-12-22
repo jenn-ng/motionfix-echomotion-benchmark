@@ -39,13 +39,11 @@ import joblib
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
-MOTIONFIX = ROOT / 'MotionFix'
-ECHOMOTION = ROOT / 'EchoMotion'
+MOTIONFIX = Path(os.environ.get('MOTIONFIX_DIR', ROOT / 'MotionFix')).resolve()
 ENV_PATH = ROOT / '.env'
 DATASET = MOTIONFIX / 'data/motionfix-dataset/motionfix.pth.tar'
-PY = ROOT / 'synthetic-ground-truth/echomotion-venv/bin/python'
+PY = sys.executable
 MOTIONFIX_RENDER_PY = MOTIONFIX / 'mfix-env/bin/python'
-CATALOG_DIR = ROOT / 'prompt_catalogs'
 
 DEFAULT_WIDTH = 832
 DEFAULT_HEIGHT = 1216
@@ -188,7 +186,7 @@ def ensure_pair_previews(args: argparse.Namespace, pair_id: str, generated_previ
         '--dataset', args.dataset,
         '--ids', pair_id,
         '--output-dir', generated_preview_dir,
-        '--stacked',
+        '--body-model-dir', args.body_model_dir,
     ], ROOT, args.dry_run)
     return find_preview(preview_dirs, pair_id, 'source'), find_preview(preview_dirs, pair_id, 'target')
 
@@ -683,6 +681,15 @@ class GeminiRequestError(RuntimeError):
     pass
 
 
+def normalize_gemini_json(value: Any, pair_id: str, iter_label: str) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        print(f'[{pair_id} {iter_label}] Gemini returned a single-item JSON array; unwrapping it.', flush=True)
+        return value[0]
+    raise SystemExit(f'Gemini JSON for {pair_id} {iter_label} was not an object or single-object list: {value}')
+
+
 def gemini_generate_json(api_key: str, model: str, parts: list[dict[str, Any]], retries: int, temperature: float, service_tier: str | None, timeout: int) -> dict[str, Any]:
     url = f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}'
     payload = {
@@ -735,7 +742,7 @@ def prepare_motion_tensor(args: argparse.Namespace, item: dict[str, Any], pair_i
     short = slugify(edit, 40)
     plan = frame_plan(len(item['motion_source']['trans']), len(item['motion_target']['trans']), args.source_start_dup, args.target_start_dup)
     raw_dir = out_dir / 'raw_concat'
-    motion_dir = ECHOMOTION / 'dataset/motionfix/motions' / out_dir.name
+    motion_dir = out_dir / 'motions'
     raw_dir.mkdir(parents=True, exist_ok=True)
     motion_dir.mkdir(parents=True, exist_ok=True)
     stem = f'concat_{pair_id}_{short}'
@@ -752,7 +759,7 @@ def prepare_motion_tensor(args: argparse.Namespace, item: dict[str, Any], pair_i
     current = bbox
 
     if not base.exists() or args.force:
-        run_cmd([PY, 'convert_motionfix_to_echomotion.py', raw_path, '--output-dir', motion_dir, '--canonicalize-dart', '--include-local', '--local-from-canonical', '--name-suffix', '_canonlocal'], ROOT, args.dry_run)
+        run_cmd([PY, 'convert_motionfix_to_echomotion.py', raw_path, '--smplh-root', args.body_model_dir, '--output-dir', motion_dir, '--canonicalize-dart', '--include-local', '--local-from-canonical', '--name-suffix', '_canonlocal'], ROOT, args.dry_run)
         produced = motion_dir / f'{raw_path.stem}_canonlocal.pt'
         if not args.dry_run and produced.exists() and produced != base:
             produced.replace(base)
@@ -815,10 +822,11 @@ def prepare_motion_tensor(args: argparse.Namespace, item: dict[str, Any], pair_i
 
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description='Preprocess MotionFix pairs into Gemini prompts and EchoMotion-ready tensors. Does not run EchoMotion video generation.')
+    ap.add_argument('--body-model-dir', type=Path, default=MOTIONFIX / 'data/body_models')
     ap.add_argument('--dataset', type=Path, default=DATASET)
     ap.add_argument('--split-file', type=Path, default=MOTIONFIX / 'data/motionfix-dataset/splits.json', help='MotionFix split JSON used when --split is set.')
     ap.add_argument('--split', choices=['train', 'val', 'test', 'all'], default='all', help='Dataset split to select from. Use --split test for the held-out MotionFix test set.')
-    ap.add_argument('--output-dir', type=Path, default=ROOT / 'EchoMotion/outputs/motion_to_video/motionfix_preprocess_native704x1280')
+    ap.add_argument('--output-dir', type=Path, default=ROOT / 'work/prepared')
     ap.add_argument('--ids', nargs='*', help='Explicit MotionFix pair ids to process.')
     ap.add_argument('--num-pairs', type=int, default=1, help='Number of pairs to process when --ids is omitted, or cap when --ids is provided.')
     ap.add_argument('--iterations-per-pair', type=int, default=1, help='Number of independent Gemini prompt variants to generate for each selected MotionFix pair.')
@@ -881,6 +889,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    for key in ('dataset', 'output_dir', 'renderer_python', 'body_model_dir', 'generated_preview_dir'):
+        value = getattr(args, key)
+        if value is not None:
+            setattr(args, key, value.resolve())
     args.output_dir.mkdir(parents=True, exist_ok=True)
     prompt_dir = args.output_dir / 'prompts'
     payload_dir = args.output_dir / 'gemini_payloads'
@@ -1019,6 +1031,7 @@ def main() -> None:
                     for quota_attempt in range(args.quota_retries + 1):
                         service_tier = None if args.gemini_service_tier in {None, 'standard'} else args.gemini_service_tier
                         prompt_result = gemini_generate_json(api_key, args.gemini_model, attempt_parts, args.gemini_retries, args.gemini_temperature, service_tier, args.gemini_timeout)
+                        prompt_result = normalize_gemini_json(prompt_result, pair_id, iter_label)
                         if 'prompt' not in prompt_result:
                             raise SystemExit(f'Gemini JSON for {pair_id} {iter_label} did not contain prompt: {prompt_result}')
                         quota_fields = classify_quota_fields(prompt_result)
